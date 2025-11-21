@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Modern Tetris — Desktop (SRS, 7-bag)</title>
+<style>
+  :root{
+    --bg:#071426; --panel:#0b1724; --text:#dcecff;
+  }
+  html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial;color:var(--text);background:linear-gradient(180deg,#041024 0%, #071426 100%);display:flex;align-items:center;justify-content:center}
+  .wrap{display:grid;grid-template-columns:220px 480px 220px;gap:18px;align-items:start}
+  .panel{background:rgba(255,255,255,0.03);padding:12px;border-radius:12px;box-shadow:0 6px 30px rgba(2,6,23,0.6)}
+  h3{margin:6px 0 12px 0}
+  canvas{display:block;border-radius:6px;background:transparent}
+  .small-legend{font-size:12px;color:#9fb0d8}
+  button{padding:8px 10px;border-radius:8px;border:0;background:#17324f;color:var(--text);cursor:pointer}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="panel" style="width:200px">
+    <h4 style="margin:0 0 8px 0">HOLD</h4>
+    <canvas id="holdCanvas" width="160" height="80"></canvas>
+    <div style="height:8px"></div>
+    <div class="small-legend">Hold: E (press once) — Hold area (left)</div>
+    <hr style="opacity:.06;margin:12px 0">
+    <div class="small-legend">Controls (Desktop only)</div>
+    <div class="small-legend">← / → : move (DAS 106ms; ARR 0 = move-to-wall)</div>
+    <div class="small-legend">Up : rotate clockwise (single press)</div>
+    <div class="small-legend">F : rotate counter-clockwise (single press)</div>
+    <div class="small-legend">W : rotate 180° (single press)</div>
+    <div class="small-legend">↓ : soft drop (land but not lock) | Space : hard drop (lock) | E : hold | R : reset</div>
+  </div>
+
+  <div class="panel" style="width:480px;display:flex;flex-direction:column;align-items:center;">
+    <h3>Modern Tetris (SRS, 7-bag)</h3>
+    <canvas id="board"></canvas>
+    <div id="score" style="margin-top:10px;display:flex;gap:12px;align-items:center">
+      <div>Score: <span id="scoreVal">0</span></div>
+      <div>Level: <span id="levelVal">1</span></div>
+      <div>Lines: <span id="linesVal">0</span></div>
+      <div><button id="btnReset">Reset (R)</button></div>
+    </div>
+  </div>
+
+  <div class="panel" style="width:200px">
+    <h4 style="margin:0 0 8px 0">NEXT (up to 5)</h4>
+    <canvas id="nextCanvas" width="160" height="300"></canvas>
+    <div style="height:10px"></div>
+    <div class="small-legend">DAS:106ms | ARR:0 (move-to-wall) | Gravity:1 cell/s | Lock delay:1s (resets on move/rotate)</div>
+  </div>
+</div>
+
+<script>
+/* Revised Tetris with requested fixes:
+ - true 180 rotation
+ - spawn inherits wall-hold (if player is holding left/right, spawn at wall)
+ - soft drop = instant land to floor but not lock (can still move/rotate)
+ - faster initial spawn gravity while in hidden rows
+ - allow rotation and movement together (no blocking)
+ - more robust DAS/ARR handling
+*/
+
+const VISIBLE_COLS = 10;
+const VISIBLE_ROWS = 20;
+const HIDDEN_ROWS = 2;
+const COLS = VISIBLE_COLS;
+const ROWS = VISIBLE_ROWS + HIDDEN_ROWS;
+const CELL = 24;
+
+const GRAVITY_MS = 1000;
+const SPAWN_GRAVITY_MS = 120; // faster when in hidden rows
+const LOCK_DELAY_MS = 1000;
+const DAS_MS = 106;
+const ARR_MS = 0; // move-to-wall
+
+const COLORS = { I:'#00FFFF', J:'#0000FF', L:'#FF7F00', O:'#FFFF00', S:'#00FF00', T:'#800080', Z:'#FF0000' };
+
+const PIECES = {
+  I:[
+    [[0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0]],
+    [[0,0,1,0],[0,0,1,0],[0,0,1,0],[0,0,1,0]],
+    [[0,0,0,0],[0,0,0,0],[1,1,1,1],[0,0,0,0]],
+    [[0,1,0,0],[0,1,0,0],[0,1,0,0],[0,1,0,0]]
+  ],
+  J:[
+    [[1,0,0],[1,1,1],[0,0,0]],
+    [[0,1,1],[0,1,0],[0,1,0]],
+    [[0,0,0],[1,1,1],[0,0,1]],
+    [[0,1,0],[0,1,0],[1,1,0]]
+  ],
+  L:[
+    [[0,0,1],[1,1,1],[0,0,0]],
+    [[0,1,0],[0,1,0],[0,1,1]],
+    [[0,0,0],[1,1,1],[1,0,0]],
+    [[1,1,0],[0,1,0],[0,1,0]]
+  ],
+  O:[
+    [[0,1,1,0],[0,1,1,0],[0,0,0,0],[0,0,0,0]],
+    [[0,1,1,0],[0,1,1,0],[0,0,0,0],[0,0,0,0]],
+    [[0,1,1,0],[0,1,1,0],[0,0,0,0],[0,0,0,0]],
+    [[0,1,1,0],[0,1,1,0],[0,0,0,0],[0,0,0,0]]
+  ],
+  S:[
+    [[0,1,1],[1,1,0],[0,0,0]],
+    [[0,1,0],[0,1,1],[0,0,1]],
+    [[0,0,0],[0,1,1],[1,1,0]],
+    [[1,0,0],[1,1,0],[0,1,0]]
+  ],
+  T:[
+    [[0,1,0],[1,1,1],[0,0,0]],
+    [[0,1,0],[0,1,1],[0,1,0]],
+    [[0,0,0],[1,1,1],[0,1,0]],
+    [[0,1,0],[1,1,0],[0,1,0]]
+  ],
+  Z:[
+    [[1,1,0],[0,1,1],[0,0,0]],
+    [[0,0,1],[0,1,1],[0,1,0]],
+    [[0,0,0],[1,1,0],[0,1,1]],
+    [[0,1,0],[1,1,0],[1,0,0]]
+  ]
+};
+
+const SRS_KICKS = {
+  normal:{
+    '0>1': [[0,0],[-1,0],[-1,1],[0,-2],[-1,-2]],
+    '1>0': [[0,0],[1,0],[1,-1],[0,2],[1,2]],
+    '1>2': [[0,0],[1,0],[1,-1],[0,2],[1,2]],
+    '2>1': [[0,0],[-1,0],[-1,1],[0,-2],[-1,-2]],
+    '2>3': [[0,0],[1,0],[1,1],[0,-2],[1,-2]],
+    '3>2': [[0,0],[-1,0],[-1,-1],[0,2],[-1,2]],
+    '3>0': [[0,0],[-1,0],[-1,-1],[0,2],[-1,2]],
+    '0>3': [[0,0],[1,0],[1,1],[0,-2],[1,-2]]
+  },
+  I:{
+    '0>1': [[0,0],[-2,0],[1,0],[-2,-1],[1,2]],
+    '1>0': [[0,0],[2,0],[-1,0],[2,1],[-1,-2]],
+    '1>2': [[0,0],[-1,0],[2,0],[-1,2],[2,-1]],
+    '2>1': [[0,0],[1,0],[-2,0],[1,-2],[-2,1]],
+    '2>3': [[0,0],[2,0],[-1,0],[2,1],[-1,-2]],
+    '3>2': [[0,0],[-2,0],[1,0],[-2,-1],[1,2]],
+    '3>0': [[0,0],[1,0],[-2,0],[1,-2],[-2,1]],
+    '0>3': [[0,0],[-1,0],[2,0],[-1,2],[2,-1]]
+  }
+};
+
+// state
+let grid = createGrid(ROWS,COLS);
+let score=0, level=1, lines=0;
+let bag=[];
+let nextQueue=[];
+let holdPiece=null;
+let canHold=true;
+let current=null;
+let lastGravity = performance.now();
+let lockStart = null;
+let isGameOver=false;
+
+let keyHold = {left:false,right:false,soft:false};
+let dasTimer=null, arrActive=false, dasSide=null;
+
+// canvas
+const boardCanvas = document.getElementById('board');
+boardCanvas.width = COLS*CELL;
+boardCanvas.height = VISIBLE_ROWS*CELL;
+const ctx = boardCanvas.getContext('2d');
+
+const holdCanvas = document.getElementById('holdCanvas');
+const holdCtx = holdCanvas.getContext('2d');
+
+const nextCanvas = document.getElementById('nextCanvas');
+const nextCtx = nextCanvas.getContext('2d');
+
+document.getElementById('btnReset').onclick = resetGame;
+
+// helpers
+function createGrid(r,c){ const g=[]; for(let y=0;y<r;y++) g.push(new Array(c).fill(null)); return g; }
+function shuffle(a){ for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } }
+function refillBag(){ if(bag.length===0){ bag=['I','J','L','O','S','T','Z']; shuffle(bag); } }
+function pull(){ refillBag(); return bag.shift(); }
+function seedQueue(){ while(nextQueue.length<6) nextQueue.push(pull()); }
+
+// spawn: now honors dasSide (spawn at wall if player is holding a direction)
+function spawn(){
+  if(nextQueue.length===0) seedQueue();
+  const t = nextQueue.shift();
+  let x = 3;
+  if(t==='I') x = 3;
+  if(t==='O') x = 4;
+  current = { type: t, rot:0, x: x, y: -HIDDEN_ROWS };
+  canHold = true;
+  seedQueue();
+  // if player is holding left/right (dasSide) at spawn, move spawned piece to that wall if possible
+  if(dasSide){
+    if(dasSide==='left'){
+      // move as far left as possible without collision
+      while(!collides(current.type,current.rot,current.x-1,current.y)) current.x--;
+    } else if(dasSide==='right'){
+      while(!collides(current.type,current.rot,current.x+1,current.y)) current.x++;
+    }
+  }
+  // immediate collision -> game over
+  if(collides(current.type,current.rot,current.x,current.y)) isGameOver=true;
+}
+
+// collision
+function collides(type,rot,x,y){
+  const shape = PIECES[type][rot];
+  for(let sy=0; sy<shape.length; sy++){
+    for(let sx=0; sx<shape[sy].length; sx++){
+      if(shape[sy][sx]){
+        const gx = x + sx;
+        const gy = y + sy;
+        if(gx<0 || gx>=COLS) return true;
+        if(gy>=ROWS) return true;
+        if(gy>=0 && grid[gy][gx]) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function place(){
+  const shape = PIECES[current.type][current.rot];
+  for(let sy=0; sy<shape.length; sy++){
+    for(let sx=0; sx<shape[sy].length; sx++){
+      if(shape[sy][sx]){
+        const gx = current.x + sx;
+        const gy = current.y + sy;
+        if(gy>=0 && gy<ROWS && gx>=0 && gx<COLS) grid[gy][gx] = current.type;
+      }
+    }
+  }
+  clearLines();
+  spawn();
+}
+
+function clearLines(){
+  let cleared=0;
+  for(let y=0;y<ROWS;y++){
+    if(grid[y].every(c=>c!==null)){
+      grid.splice(y,1);
+      grid.unshift(new Array(COLS).fill(null));
+      cleared++;
+    }
+  }
+  if(cleared){
+    lines += cleared;
+    score += scoreFromLines(cleared);
+    level = Math.floor(lines/10)+1;
+  }
+}
+function scoreFromLines(n){ const table={1:100,2:300,3:500,4:800}; return (table[n]||0)*level; }
+
+// hard drop (locks)
+function hardDrop(){
+  while(!collides(current.type,current.rot,current.x,current.y+1)) current.y++;
+  place(); lockStart=null;
+}
+
+// soft drop: instantly land to floor but do NOT lock; allow further movement/rotation
+function softDropInstantLand(){
+  while(!collides(current.type,current.rot,current.x,current.y+1)) current.y++;
+  // piece now touching; start lock timer as usual (player can still move/rotate to reset)
+  if(lockStart===null) lockStart = performance.now();
+}
+
+// move
+function move(dx){
+  if(!current) return false;
+  if(!collides(current.type,current.rot,current.x+dx,current.y)){
+    current.x += dx;
+    lockStart = null;
+    return true;
+  }
+  return false;
+}
+
+// hold
+function hold(){
+  if(!canHold || !current) return;
+  if(!holdPiece){
+    holdPiece = current.type;
+    spawn();
+  } else {
+    const temp = holdPiece;
+    holdPiece = current.type;
+    current = { type: temp, rot:0, x: (temp==='O'?4: (temp==='I'?3:3) ), y:-HIDDEN_ROWS };
+    // if spawn side held, apply move-to-wall
+    if(dasSide){
+      if(dasSide==='left'){
+        while(!collides(current.type,current.rot,current.x-1,current.y)) current.x--;
+      } else {
+        while(!collides(current.type,current.rot,current.x+1,current.y)) current.x++;
+      }
+    }
+    if(collides(current.type,current.rot,current.x,current.y)) isGameOver=true;
+  }
+  canHold = false;
+}
+
+// SRS rotate with kicks
+function tryRotate(type,from,to){
+  const lookup = (type==='I' ? SRS_KICKS.I : SRS_KICKS.normal);
+  const key = `${from}>${to}`;
+  const kicks = lookup[key] || [[0,0]];
+  for(const k of kicks){
+    const nx = current.x + k[0];
+    const ny = current.y - k[1];
+    if(!collides(type,to,nx,ny)){
+      current.x = nx;
+      current.y = ny;
+      return true;
+    }
+  }
+  return false;
+}
+
+// 180 rotation: try standard small offset set
+function tryRotate180(type,from){
+  const to = (from+2)%4;
+  // prefer no offset, then ±1 x, ±1 y, ±2 x
+  const offsets = [[0,0],[1,0],[-1,0],[0,1],[0,-1],[2,0],[-2,0],[1,1],[-1,1],[1,-1],[-1,-1]];
+  for(const off of offsets){
+    const nx = current.x + off[0];
+    const ny = current.y + off[1];
+    if(!collides(type,to,nx,ny)){
+      current.x = nx;
+      current.y = ny;
+      current.rot = to;
+      return true;
+    }
+  }
+  return false;
+}
+
+function rotate(dir){
+  if(!current) return;
+  const from = current.rot;
+  if(dir===2){
+    // try dedicated 180
+    if(tryRotate180(current.type,from)){ lockStart=null; return true; }
+    // fallback: two single rotations (tries)
+    if(tryRotate(current.type,from,(from+1)%4)){ current.rot=(from+1)%4; lockStart=null; return true; }
+    if(tryRotate(current.type,(from+1)%4,(from+2)%4)){ current.rot=(from+2)%4; lockStart=null; return true; }
+    if(tryRotate(current.type,from,(from+3)%4)){ current.rot=(from+3)%4; lockStart=null; return true; }
+    if(tryRotate(current.type,(from+3)%4,(from+2)%4)){ current.rot=(from+2)%4; lockStart=null; return true; }
+    return false;
+  } else {
+    const to = (from + (dir+4))%4;
+    if(tryRotate(current.type,from,to)){ current.rot = to; lockStart=null; return true; }
+    return false;
+  }
+}
+
+const singleTriggerKeys = new Set(['ArrowUp','KeyF','KeyW','KeyE','Space','KeyR']);
+window.addEventListener('keydown',(e)=>{
+  if(isGameOver) return;
+  if(singleTriggerKeys.has(e.code) && e.repeat) return;
+  if(e.code==='ArrowLeft' || e.code==='ArrowRight'){
+    e.preventDefault();
+    startDAS(e.code==='ArrowLeft'?'left':'right');
+  }
+  if(e.code==='ArrowUp'){ e.preventDefault(); rotate(1); render(); }
+  if(e.code==='KeyF'){ e.preventDefault(); rotate(-1); render(); }
+  if(e.code==='KeyW'){ e.preventDefault(); rotate(2); render(); } // 180
+  if(e.code==='ArrowDown'){ e.preventDefault(); softDropInstantLand(); render(); }
+  if(e.code==='Space'){ e.preventDefault(); hardDrop(); render(); }
+  if(e.code==='KeyE'){ e.preventDefault(); hold(); render(); }
+  if(e.code==='KeyR'){ resetGame(); }
+});
+
+window.addEventListener('keyup',(e)=>{
+  if(e.code==='ArrowLeft') stopDAS('left');
+  if(e.code==='ArrowRight') stopDAS('right');
+  if(e.code==='ArrowDown') keyHold.soft=false;
+});
+
+function startDAS(side){
+  // clear previous
+  clearTimeout(dasTimer);
+  arrActive = false;
+  dasSide = side;
+  if(side==='left'){ keyHold.left=true; keyHold.right=false; }
+  else { keyHold.right=true; keyHold.left=false; }
+  // single move immediately
+  move(side==='left'?-1:1);
+  render();
+  // after DAS_MS, if ARR_MS===0 -> move-to-wall; else set arrActive
+  dasTimer = setTimeout(()=>{
+    if(ARR_MS===0){
+      // move-to-wall but don't block rotation: just snap
+      if(side==='left'){
+        while(move(-1)){}
+      } else {
+        while(move(1)){}
+      }
+      render();
+    } else {
+      arrActive = true;
+    }
+  }, DAS_MS);
+}
+
+function stopDAS(side){
+  if(side==='left') keyHold.left=false;
+  else keyHold.right=false;
+  arrActive=false;
+  clearTimeout(dasTimer);
+  // keep dasSide so spawn can read if user continues holding direction
+  dasSide = (keyHold.left? 'left' : (keyHold.right? 'right' : null));
+}
+
+function update(now){
+  if(isGameOver){ render(); drawGameOver(); return; }
+  if(!current) spawn();
+  // dynamic gravity: faster while in hidden rows
+  const gravityInterval = (current && current.y < 0) ? SPAWN_GRAVITY_MS : GRAVITY_MS;
+  if(performance.now() - lastGravity >= gravityInterval){
+    if(!collides(current.type,current.rot,current.x,current.y+1)){
+      current.y++; lastGravity = performance.now(); lockStart=null;
+    } else {
+      if(lockStart===null) lockStart = performance.now();
+      else if(performance.now() - lockStart >= LOCK_DELAY_MS){
+        place(); lockStart=null; lastGravity = performance.now();
+      }
+    }
+  }
+  render();
+  requestAnimationFrame(update);
+}
+
+function render(){
+  ctx.fillStyle = '#071426';
+  ctx.fillRect(0,0,boardCanvas.width,boardCanvas.height);
+  drawGridLines();
+  for(let y=0;y<VISIBLE_ROWS;y++){
+    for(let x=0;x<COLS;x++){
+      const gy = y + HIDDEN_ROWS;
+      const cell = grid[gy][x];
+      if(cell) drawCell(x,y,COLORS[cell]);
+    }
+  }
+  if(current){
+    const shape = PIECES[current.type][current.rot];
+    for(let sy=0; sy<shape.length; sy++){
+      for(let sx=0; sx<shape[sy].length; sx++){
+        if(shape[sy][sx]){
+          const gx = current.x + sx;
+          const gy = current.y + sy;
+          const vy = gy - HIDDEN_ROWS;
+          if(vy>=0 && vy<VISIBLE_ROWS && gx>=0 && gx<COLS){
+            drawCell(gx,vy,COLORS[current.type]);
+          }
+        }
+      }
+    }
+  }
+  drawHold();
+  drawNext();
+  document.getElementById('scoreVal').textContent = score;
+  document.getElementById('levelVal').textContent = level;
+  document.getElementById('linesVal').textContent = lines;
+}
+
+function drawCell(x,y,color){
+  ctx.fillStyle = color;
+  ctx.fillRect(x*CELL, y*CELL, CELL-1, CELL-1);
+}
+
+function drawGridLines(){
+  ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([2,4]);
+  for(let x=0;x<=COLS;x++){
+    const px = x*CELL + 0.5;
+    ctx.beginPath(); ctx.moveTo(px,0); ctx.lineTo(px,VISIBLE_ROWS*CELL); ctx.stroke();
+  }
+  for(let y=0;y<=VISIBLE_ROWS;y++){
+    const py = y*CELL + 0.5;
+    ctx.beginPath(); ctx.moveTo(0,py); ctx.lineTo(COLS*CELL,py); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+}
+
+function drawHold(){
+  holdCtx.clearRect(0,0,holdCanvas.width,holdCanvas.height);
+  holdCtx.fillStyle='#071822';
+  holdCtx.fillRect(0,0,holdCanvas.width,holdCanvas.height);
+  if(!holdPiece) return;
+  const shape = PIECES[holdPiece][0];
+  const cell = 18;
+  const offsX = 20;
+  const offsY = 8;
+  for(let y=0;y<shape.length;y++){
+    for(let x=0;x<shape[y].length;x++){
+      if(shape[y][x]){
+        holdCtx.fillStyle = COLORS[holdPiece];
+        holdCtx.fillRect(offsX + x*cell, offsY + y*cell, cell-2, cell-2);
+      }
+    }
+  }
+}
+
+function drawNext(){
+  nextCtx.clearRect(0,0,nextCanvas.width,nextCanvas.height);
+  nextCtx.fillStyle='#071822';
+  nextCtx.fillRect(0,0,nextCanvas.width,nextCanvas.height);
+  const cell = 14;
+  const startX = 20;
+  const startY = 8;
+  for(let i=0;i<Math.min(5,nextQueue.length);i++){
+    const t = nextQueue[i];
+    const shape = PIECES[t][0];
+    const yOff = startY + i*56;
+    for(let y=0;y<shape.length;y++){
+      for(let x=0;x<shape[y].length;x++){
+        if(shape[y][x]){
+          nextCtx.fillStyle = COLORS[t];
+          nextCtx.fillRect(startX + x*cell, yOff + y*cell, cell-2, cell-2);
+        }
+      }
+    }
+  }
+}
+
+function drawGameOver(){
+  ctx.fillStyle='rgba(0,0,0,0.6)';
+  ctx.fillRect(0,0,boardCanvas.width,boardCanvas.height);
+  ctx.fillStyle='#fff';
+  ctx.font='28px sans-serif';
+  ctx.fillText('GAME OVER', 70, boardCanvas.height/2);
+}
+
+function resetGame(){
+  grid = createGrid(ROWS,COLS);
+  score=0; level=1; lines=0; bag=[]; nextQueue=[]; holdPiece=null; canHold=true; current=null; isGameOver=false; lockStart=null; arrActive=false; keyHold={left:false,right:false,soft:false};
+  seedQueue(); spawn(); render();
+}
+
+seedQueue();
+spawn();
+requestAnimationFrame(update);
+render();
+
+</script>
+</body>
+</html>
